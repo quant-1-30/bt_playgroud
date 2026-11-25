@@ -9,6 +9,8 @@ from .base import XtpBaseService, to_serializable
 
 log = logging.getLogger(__name__)
 
+_MAX_BACKOFF = 30.0  
+
 
 def _make_spi_class(quote_base: type) -> type:
     """XTP QuoteApi SPI and  delegate to QuoteService"""
@@ -18,8 +20,7 @@ def _make_spi_class(quote_base: type) -> type:
 
         def onDisconnected(self, reason):
             if self._owner:
-                log.warning("XTP quote disconnected: reason=%s", reason)
-                self._owner._emit_event("onDisconnected", {"reason": reason})
+                self._owner._on_disconnected(reason)
 
         def onError(self, data):
             if self._owner:
@@ -61,32 +62,101 @@ class QuoteService(XtpBaseService):
 
     def __init__(self, cfg: XtpQuoteConfig) -> None:
         super().__init__(cfg)
+        self._vnxtpquote = None
+        # exchange_id -> {ticker_name: ticker_dict}, 
+        self._subscribed: dict[int, dict[str, dict]] = {}
+        self._reconnect_task: Optional[asyncio.Task] = None
+        self._stopping = False
 
+    # ------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------
     async def start(self, loop: asyncio.AbstractEventLoop) -> None:
         from . import import_quote_api
+
         self._loop = loop
-        vnxtpquote = import_quote_api()
-        SpiClass = _make_spi_class(vnxtpquote.QuoteApi)
+        self._vnxtpquote = import_quote_api()
+        self._create_and_login()
+        self._started = True
+        log.info("XTP quote logged in")
+
+    def _create_and_login(self) -> None:
+        """QuoteApi"""
+        if self._api is not None:
+            try:
+                self._api.exit()
+            except Exception:
+                pass
+            self._api = None
+        SpiClass = _make_spi_class(self._vnxtpquote.QuoteApi)
         api = SpiClass()
         api._owner = self
         api.createQuoteApi(self._cfg.client_id, self._cfg.log_path, self._cfg.log_level)
         api.setHeartBeatInterval(self._cfg.heartbeat_interval)
-        self._api = api
         ret = api.login(self._cfg.ip, self._cfg.port, self._cfg.user, self._cfg.password, 1, "")
         if ret != 0:
             raise RuntimeError(f"XTP quote login failed: {api.getApiLastError()}")
-        self._started = True
-        log.info("XTP quote logged in")
+        self._api = api
 
     async def stop(self) -> None:
-        if not self._started:
-            return
-        try:
-            if self._api:
+        self._stopping = True
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            self._reconnect_task.cancel()
+            try:
+                await self._reconnect_task
+            except asyncio.CancelledError:
+                pass
+            self._reconnect_task = None
+        if self._api is not None:
+            try:
                 self._api.exit()
-        finally:
-            self._started = False
-            self._force_wake_subscribers()
+            except Exception:
+                pass
+            self._api = None
+        self._started = False
+        self._force_wake_subscribers()
+
+    # ------------------------------------------------------------------
+    # reconnect
+    # ------------------------------------------------------------------
+    def _on_disconnected(self, reason: Any) -> None:
+        """C++ SPI"""
+        self._started = False
+        log.warning("XTP quote disconnected: reason=%s, 触发重连", reason)
+        self._emit_event("onDisconnected", {"reason": reason})
+        if self._loop is not None and not self._stopping:
+            self._loop.call_soon_threadsafe(self._schedule_reconnect)
+
+    def _schedule_reconnect(self) -> None:
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = self._loop.create_task(self._reconnect_loop())
+
+    async def _reconnect_loop(self) -> None:
+        backoff = 1.0
+        while not self._stopping:
+            await asyncio.sleep(backoff)
+            try:
+                # login/exit/subscribe block api
+                await asyncio.to_thread(self._reconnect_once)
+                self._started = True
+                log.info("XTP quote reconnected (重订阅 %d 个分组)", len(self._subscribed))
+                self._reconnect_task = None
+                return
+            except Exception as e:
+                log.warning("XTP quote 重连失败: %s, %.0fs 后重试", e, backoff)
+                backoff = min(backoff * 2, _MAX_BACKOFF)
+        self._reconnect_task = None
+
+    def _reconnect_once(self) -> None:
+        self._create_and_login()
+        self._resubscribe_all()
+
+    def _resubscribe_all(self) -> None:
+        for eid, bucket in list(self._subscribed.items()):
+            items = list(bucket.values())
+            r = self._api.subscribeMarketData(items, len(items), eid)
+            if r != 0:
+                log.warning("exchange_id=%s ret=%s", eid, r)
 
     # ------------------------------------------------------------------
     # QuoteService
@@ -94,11 +164,21 @@ class QuoteService(XtpBaseService):
     def subscribe_market_data(self, tickers: list) -> dict:
         if not tickers:
             return {"ret": 0}
+        if not self._started:
+            return {"ret": -1, "error": "quote disconnected"}
+        for t in tickers:
+            eid = t.get("exchange_id", 2) if isinstance(t, dict) else 2
+            name = t.get("ticker") if isinstance(t, dict) else str(t)
+            self._subscribed.setdefault(eid, {})[name] = t
         return self._grouped_call(tickers, self._api.subscribeMarketData)
 
     def unsubscribe_market_data(self, tickers: list) -> dict:
         if not tickers:
             return {"ret": 0}
+        for t in tickers:
+            eid = t.get("exchange_id", 2) if isinstance(t, dict) else 2
+            name = t.get("ticker") if isinstance(t, dict) else str(t)
+            self._subscribed.get(eid, {}).pop(name, None)
         return self._grouped_call(tickers, self._api.unsubscribeMarketData)
 
     def _grouped_call(self, tickers: list, api_fn) -> dict:
