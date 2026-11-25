@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "client"))  # test-fixture client
 
 from xtp_service.protocol.codec import (  # noqa: E402
     EOF,
@@ -55,7 +56,7 @@ def test_chinese_string_roundtrip():
 
 
 def test_client_codec_compatible():
-    from client.codec import decode_payload as client_decode, encode_request as client_encode
+    from codec import decode_payload as client_decode, encode_request as client_encode
 
     req_payload = client_encode("ping", {})
     req = unpack_request(req_payload)

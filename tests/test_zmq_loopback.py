@@ -12,8 +12,8 @@ from xtp_service.rpc.handlers import register_handlers  # noqa: E402
 from xtp_service.rpc.registry import rpc_registry  # noqa: E402
 from xtp_service.transport.zmq_server import ZmqServer  # noqa: E402
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "client"))
-from zmq_client import XtpClient  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent / "client"))
+from zmq_client import ZmqClient  # noqa: E402
 
 
 def _free_port() -> int:
@@ -43,7 +43,7 @@ async def _start_server(port: int) -> ZmqServer:
 async def test_ping_pong():
     port = _free_port()
     server = await _start_server(port)
-    client = XtpClient(f"tcp://127.0.0.1:{port}", timeout=5.0)
+    client = ZmqClient(f"tcp://127.0.0.1:{port}", timeout=5.0)
     try:
         await client.connect()
         result = await asyncio.wait_for(client.ping(), timeout=5.0)
@@ -71,7 +71,7 @@ async def test_streaming_frames():
     server = ZmqServer(cfg)
     task = asyncio.create_task(server.start())
     await asyncio.sleep(0.3)
-    client = XtpClient(f"tcp://127.0.0.1:{port}", timeout=5.0)
+    client = ZmqClient(f"tcp://127.0.0.1:{port}", timeout=5.0)
     try:
         await client.connect()
         frames = []

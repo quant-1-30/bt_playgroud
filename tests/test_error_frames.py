@@ -12,8 +12,8 @@ from xtp_service.rpc.handlers import register_handlers  # noqa: E402
 from xtp_service.rpc.registry import rpc_registry  # noqa: E402
 from xtp_service.transport.zmq_server import ZmqServer  # noqa: E402
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "client"))
-from zmq_client import XtpClient  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent / "client"))
+from zmq_client import ZmqClient  # noqa: E402
 
 
 def _free_port():
@@ -33,7 +33,7 @@ async def test_method_not_found_returns_error_field():
     server = ZmqServer(cfg)
     task = asyncio.create_task(server.start())
     await asyncio.sleep(0.5)
-    client = XtpClient(f"tcp://127.0.0.1:{port}", timeout=5.0)
+    client = ZmqClient(f"tcp://127.0.0.1:{port}", timeout=5.0)
     try:
         await client.connect()
         result = await asyncio.wait_for(client.call("nonexistent.method", {}), timeout=5.0)
@@ -59,7 +59,7 @@ async def test_dispatch_exception_returns_error_field():
     server = ZmqServer(cfg)
     task = asyncio.create_task(server.start())
     await asyncio.sleep(0.5)
-    client = XtpClient(f"tcp://127.0.0.1:{port}", timeout=5.0)
+    client = ZmqClient(f"tcp://127.0.0.1:{port}", timeout=5.0)
     try:
         await client.connect()
         result = await asyncio.wait_for(client.call("test.boom", {}), timeout=5.0)

@@ -82,3 +82,83 @@ async def test_broadcaster_run_sends_frames_with_identity():
     assert frames[0] == b"client-identity"
     assert frames[1] == b"req-id"
     assert len(frames[2]) > 0  # encoded body
+
+
+async def test_broadcaster_pumps_are_per_subscriber_no_head_of_line_block():
+    """A stuck subscriber must not block delivery to other subscribers."""
+    hub = BroadcastHub(maxsize=100)
+
+    class SelectiveSocket:
+        def __init__(self):
+            self.sent: list[tuple[bytes, bytes]] = []
+            self._block_for: bytes | None = None
+            self._gate = asyncio.Event()
+            self._gate.set()
+
+        def block(self, identity: bytes) -> None:
+            self._block_for = identity
+            self._gate.clear()
+
+        def release(self) -> None:
+            self._block_for = None
+            self._gate.set()
+
+        async def send_multipart(self, frames):
+            if frames[0] == self._block_for:
+                await self._gate.wait()
+            self.sent.append((frames[0], frames[1]))
+
+    sub_slow = hub.subscribe(b"slow", b"r1")
+    sub_fast = hub.subscribe(b"fast", b"r2")
+    sock = SelectiveSocket()
+    bc = Broadcaster(asyncio.Queue(), hub, sock, "test")
+    task = asyncio.create_task(bc.run())
+    await asyncio.sleep(0.05)
+
+    sock.block(b"slow")  # slow subscriber's send now blocks forever
+    await bc.source_queue.put({"event": "e1"})
+    await bc.source_queue.put({"event": "e2"})
+    await asyncio.sleep(0.15)
+
+    # fast subscriber got both frames even though slow is stuck
+    fast_ids = [rid for ident, rid in sock.sent if ident == b"fast"]
+    assert fast_ids == [b"r2", b"r2"], f"fast subscriber starved: {fast_ids}"
+
+    sock.release()
+    await asyncio.sleep(0.1)
+    slow_ids = [rid for ident, rid in sock.sent if ident == b"slow"]
+    assert slow_ids == [b"r1", b"r1"], f"slow subscriber missed frames: {slow_ids}"
+
+    await bc.stop()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+async def test_broadcaster_same_identity_multiple_subscriptions():
+    """一个 DEALER identity 可同时持有多个订阅(req_id 不同),每个都应有独立 pump。"""
+    hub = BroadcastHub(maxsize=10)
+    hub.subscribe(b"same-id", b"req-1")
+    hub.subscribe(b"same-id", b"req-2")
+
+    sent = []
+
+    class FakeSocket:
+        async def send_multipart(self, frames):
+            sent.append((frames[0], frames[1]))
+
+    bc = Broadcaster(asyncio.Queue(), hub, FakeSocket(), "test")
+    task = asyncio.create_task(bc.run())
+    await asyncio.sleep(0.05)
+
+    await bc.source_queue.put({"event": "e1"})
+    await asyncio.sleep(0.1)
+
+    assert sorted(rid for _, rid in sent) == [b"req-1", b"req-2"]
+
+    await bc.stop()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
