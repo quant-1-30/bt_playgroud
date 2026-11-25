@@ -1,7 +1,4 @@
 #!/bin/bash
-# macOS 容器环境配置脚本
-# 用途: 在 ubuntu 容器中安装 Python 3.11 和 Poetry
-# 使用方法: 在容器内执行此脚本
 
 set -e
 
@@ -23,8 +20,10 @@ echo "系统架构: $ARCH"
 
 # XTP .so 库是 x86 架构，必须运行在 amd64/x86_64 平台
 if [[ "$ARCH" == "x86_64" ]]; then
-    PYTHON_VERSION="python3.11"
-    echo "✓ x86_64/amd64 平台（XTP 兼容）"
+    # XTP .so 是 Boost.Python 针对 Python 3.10 编译的 (libboost_python310.so),
+    # 必须用 python3.10 而非 3.11。
+    PYTHON_VERSION="python3.10"
+    echo "✓ x86_64/amd64 平台(XTP 兼容）"
 elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
     echo "❌ 错误: XTP .so 库是 x86 架构，不支持 ARM 平台"
     echo "   请使用 --platform linux/amd64 启动容器"
@@ -49,7 +48,9 @@ apt-get install -y \
     build-essential \
     libssl-dev \
     libffi-dev \
-    python3-dev
+    python3-dev \
+    libboost-thread1.74.0 \
+    libboost-python1.74.0
 
 echo ""
 echo "步骤 3/5: 安装 Poetry..."

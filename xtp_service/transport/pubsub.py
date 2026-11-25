@@ -115,9 +115,16 @@ class BroadcastHub:
 class Broadcaster:
     """
       frame[identity, req_id, body] 
-      broadcaster = Broadcaster(trader_event_queue, hub, router_socket, "trader")
+      broadcaster = Broadcaster(trader_event_queue, hub, pub_socket, "trader")
       task = asyncio.create_task(broadcaster.run())
       await broadcaster.stop()
+
+    Fan-out is decoupled from per-subscriber send: ``run()`` only publishes to
+    the hub (where ``maxsize``/``drop_policy`` actually apply), while one pump
+    coroutine per subscriber drains its queue and sends. This prevents a single
+    slow/stuck client from blocking delivery to every other subscriber
+    (head-of-line blocking) and lets the hub's bounded queue + drop policy
+    provide real backpressure / loss accounting.
     """
 
     def __init__(
@@ -133,9 +140,53 @@ class Broadcaster:
         self.log_name = log_name
         self._task: Optional[asyncio.Task] = None
         self._running = False
+        self._pumps: dict[tuple[bytes, bytes], asyncio.Task] = {}
+
+    @staticmethod
+    def _sub_key(sub: Subscriber) -> tuple[bytes, bytes]:
+        # keyed by (identity, req_id) so a client can hold several concurrent
+        # subscriptions over the same DEALER identity
+        return (sub.identity, sub.req_id)
+
+    async def _send_frames(self, frames: list[bytes]) -> None:
+        sock = self.send_socket() if callable(self.send_socket) else self.send_socket
+        if sock is None:
+            return
+        res = sock.send_multipart(frames)
+        if asyncio.iscoroutine(res):
+            await res
+
+    async def _pump_subscriber(self, sub: Subscriber) -> None:
+        from xtp_service.protocol import encode_response
+        while self._running and sub.alive:
+            try:
+                item = await sub.queue.get()
+            except asyncio.CancelledError:
+                break
+            body = encode_response(result=item)
+            try:
+                await self._send_frames([sub.identity, sub.req_id, body])
+            except Exception as e:
+                log.warning("%s broadcaster: send failed to %s, unsubscribing: %s",
+                            self.log_name, sub.identity[:16], e)
+                self.hub.unsubscribe(sub)
+                break
+        self._pumps.pop(self._sub_key(sub), None)
+
+    def _reconcile_pumps(self) -> None:
+        """Start a pump for each live subscriber and cancel pumps whose subscriber is gone."""
+        active = {self._sub_key(sub) for sub in self.hub._subscribers if sub.alive}
+        for key in list(self._pumps.keys()):
+            if key not in active:
+                task = self._pumps.pop(key, None)
+                if task and not task.done():
+                    task.cancel()
+        for sub in self.hub._subscribers:
+            key = self._sub_key(sub)
+            if sub.alive and key not in self._pumps:
+                self._pumps[key] = asyncio.create_task(self._pump_subscriber(sub))
 
     async def run(self) -> None:
-        from xtp_service.protocol import encode_response
         self._running = True
         log.info("%s broadcaster started", self.log_name)
 
@@ -144,24 +195,17 @@ class Broadcaster:
                 frame = await self.source_queue.get()
                 if frame is None:
                     break
-                # fan-out to hub queues
+                self._reconcile_pumps()
                 await self.hub.publish(frame)
-                # send to each subscriber via socket
-                for sub in list(self.hub._subscribers):
-                    if not sub.alive:
-                        continue
-                    body = encode_response(result=frame)
-                    try:
-                        await self.send_socket.send_multipart([sub.identity, sub.req_id, body])
-                    except Exception as e:
-                        log.warning("%s broadcaster: send failed to %s, unsubscribing: %s",
-                                    self.log_name, sub.identity[:16], e)
-                        self.hub.unsubscribe(sub)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 log.warning("%s broadcaster error: %s", self.log_name, e)
 
+        for task in list(self._pumps.values()):
+            if not task.done():
+                task.cancel()
+        self._pumps.clear()
         log.info("%s broadcaster stopped", self.log_name)
 
     def start(self) -> asyncio.Task:
@@ -180,4 +224,8 @@ class Broadcaster:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        for task in list(self._pumps.values()):
+            if not task.done():
+                task.cancel()
+        self._pumps.clear()
         self.hub.unsubscribe_all()

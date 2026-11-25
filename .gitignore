@@ -216,3 +216,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# XTP 账号凭证 (勿提交; 用 config.toml.example 作模板)
+config.toml
+log/

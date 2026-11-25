@@ -1,7 +1,7 @@
 [tool.poetry]
 name = "xtp-service"
 version = "2.2.50.8"
-description = "XTP 量化交易服务：封装中泰 XTP C++ API 并通过 ZMQ 对外提供 RPC，部署于 ARM Linux 容器"
+description = "XTP 量化交易服务：封装中泰 XTP C++ API 并通过 ZMQ 对外提供 RPC，部署于 x86-64 Linux 容器"
 authors = ["hengxinliu"]
 readme = "README.md"
 packages = [{ include = "xtp_service" }]

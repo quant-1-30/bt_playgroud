@@ -1,21 +1,21 @@
 # XTP + ZMQ RPC 量化交易服务
 
-中泰证券 XTP 极速交易/行情 Python API 的工程化封装。本仓库已重构为标准 Poetry 工程，通过 **ZMQ** 把 XTP 能力以 **RPC** 形式对外暴露，适配 **「XTP 服务跑在 ARM 容器、bt_studio 跑在宿主机」** 的部署拓扑。
+中泰证券 XTP 极速交易/行情 Python API 的工程化封装。本仓库已重构为标准 Poetry 工程，通过 **ZMQ** 把 XTP 能力以 **RPC** 形式对外暴露，适配 **「XTP 服务跑在 x86-64 容器、bt_studio 跑在宿主机」** 的部署拓扑。
 
 ## 架构总览
 
 ```
 ┌───────────────────────────────────┐         ┌───────────────────────────────────┐
-│  XTP 服务（ARM Linux 容器）        │  ZMQ    │  bt_studio（宿主机 macOS）          │
+│  XTP 服务（x86-64 Linux 容器）        │  ZMQ    │  bt_studio（宿主机 macOS）          │
 │  本仓库 Poetry 包 xtp_service      │  TCP    │  独立 Poetry 项目                  │
-│  • vnxtp*.so + libxtp*api.so      │◀───────▶│  • 拷入 client/zmq_client.py       │
-│  • ZMQ Server（仅暴露端口）        │         │  • 拷入 client/codec.py            │
-│  • TraderApi / QuoteApi 封装       │         │  • import zmq_client 调用           │
+│  • vnxtp*.so + libxtp*api.so      │◀───────▶│  • 内置 plugins/zmq_client/zmq_client.py │
+│  • ZMQ Server（仅暴露端口）        │         │  • 内置 plugins/zmq_client/codec.py      │
+│  • TraderApi / QuoteApi 封装       │         │  • import zmq_client 调用               │
 └───────────────────────────────────┘         └───────────────────────────────────┘
 ```
 
 - **本仓库（容器内）= 只含 ZMQ Server**：加载 XTP 原生库，登录交易/行情，通过 ROUTER+DEALER+worker pool 对外提供 RPC。
-- **bt_studio（宿主机）**：拷贝 `client/zmq_client.py` + `client/codec.py` 两个文件即可，依赖 `pyzmq` + `msgpack`，无需 XTP 原生库。
+- **bt_studio（宿主机）**：规范 client 已拆两层——通用传输 `bt_studio/plugins/zmq_client/`（`ZmqClient` + `codec.py`）与 XTP 行情 `bt_studio/plugins/xtp/`（`TopkQuoteCache`），依赖 `pyzmq` + `msgpack`，无需 XTP 原生库。
 
 ## 目录结构
 
@@ -24,7 +24,7 @@ bt_playgroud/
 ├── pyproject.toml              # Poetry：xtp-service 包（仅 server）
 ├── xtp_service/                # 镜像内唯一 Python 包
 │   ├── config.py               #   配置加载（env + config.toml）
-│   ├── api/                    #   XTP 原生封装（容器内 Linux/ARM only）
+│   ├── api/                    #   XTP 原生封装（容器内 Linux/x86-64 only）
 │   │   ├── trader_service.py   #     TraderApi：SPI C++线程→asyncio.Queue 桥接
 │   │   └── quote_service.py    #     QuoteApi：行情推送→asyncio
 │   ├── protocol/codec.py       #   msgpack 编解码 + RpcErrorCode
@@ -32,13 +32,11 @@ bt_playgroud/
 │   │   ├── registry.py         #     含 HandlerEntry / is_on_subscribe
 │   │   └── handlers.py
 │   └── transport/
-│       ├── zmq_server.py       #   ROUTER+DEALER+zmq.proxy+worker pool
+│       ├── zmq_server.py       #   ROUTER+DEALER+asyncio 双向泵+worker pool
 │       └── pubsub.py           #   BroadcastHub / Broadcaster（长连接订阅解耦）
-├── client/                     # bt_studio 拷贝这两个文件即用
-│   ├── zmq_client.py           #   纯 asyncio DEALER：call()/subscribe()
-│   └── codec.py                #   msgpack 编解码（与 server 一致）
 ├── scripts/run_server.py       # 容器入口：加载库→登录→注册handler→起ZMQ
 ├── tests/                      # 协议 + ZMQ loopback + pubsub + error + timeout（macOS 可跑）
+│   └── client/                 #   test fixture：bt_studio/plugins/zmq_client 的规范 client 副本（仅 loopback 测试用）
 └── docs/PERFORMANCE_AUDIT.md   # 性能审计与修复记录
 ```
 
@@ -50,7 +48,7 @@ bt_playgroud/
 poetry install
 ```
 
-> 运行环境必须是 ARM Linux 容器，且 `source/Linux/xtp_api_python3_2.2.50.8/` 下有编译好的 `vnxtp*.so` 与 `xtpapi/libxtp*api.so`。
+> 运行环境必须是 x86-64 Linux 容器，且 `source/Linux/xtp_api_python3_2.2.50.8/` 下有编译好的 `vnxtp*.so` 与 `xtpapi/libxtp*api.so`。
 
 ### 2. 配置
 
@@ -85,9 +83,9 @@ poetry run xtp-server
 
 ## 二、宿主机侧（bt_studio）接入
 
-### 1. 拷贝两个文件
+### 1. 复用规范 client
 
-把本仓库的 `client/zmq_client.py` 与 `client/codec.py` 拷贝到 bt_studio 项目中。
+bt_studio 已内置规范 client（`bt_studio/plugins/zmq_client/`（`ZmqClient`+`codec.py`）与 `bt_studio/plugins/xtp/`（`TopkQuoteCache`））；本仓库 `tests/client/{codec,zmq_client,quote_cache}.py` 是其 loopback 测试夹具副本，三者 byte-identical。
 
 ### 2. 安装依赖
 
@@ -100,10 +98,10 @@ poetry add pyzmq msgpack
 
 ```python
 import asyncio
-from zmq_client import XtpClient
+from zmq_client import ZmqClient
 
 async def main():
-    client = XtpClient("tcp://<容器IP>:5570", timeout=10.0)
+    client = ZmqClient("tcp://<容器IP>:5570", timeout=10.0)
     await client.connect()
 
     # 健康检查
@@ -122,7 +120,7 @@ async def main():
 asyncio.run(main())
 ```
 
-> **IPv6 说明**：`XtpClient` 默认关闭 IPv6（`enable_ipv6=False`）。如果容器网络需要 IPv6，传 `XtpClient(endpoint, enable_ipv6=True)`。
+> **IPv6 说明**：`ZmqClient` 默认关闭 IPv6（`enable_ipv6=False`）。如果容器网络需要 IPv6，传 `ZmqClient(endpoint, enable_ipv6=True)`。
 
 ## 三、RPC 方法清单
 
@@ -174,7 +172,7 @@ python3 -m pytest tests/ -v
 
 测试覆盖：
 - `test_protocol.py`：msgpack 编解码往返、中文字段、client/server codec 互通、encode_error、unpack_request 容错。
-- `test_zmq_loopback.py`：真实启动 ZMQ server + XtpClient，验证 ping/pong 与流式多帧。
+- `test_zmq_loopback.py`：真实启动 ZMQ server + ZmqClient，验证 ping/pong 与流式多帧。
 - `test_zmq_loopback_ext.py`：订阅不阻塞 worker pool、突发 5000 帧背压。
 - `test_error_frames.py`：错误帧走 `error` 字段、方法未找到返回 -32601、handler 异常返回 -32000。
 - `test_pubsub.py`：BroadcastHub subscribe/publish/unsubscribe/丢弃策略/Broadcaster 帧格式。

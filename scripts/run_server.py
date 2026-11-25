@@ -42,13 +42,17 @@ async def _run() -> None:
     if trader is not None:
         trader_hub = server.setup_hub("trader.subscribe_events")
         trader_source_q = trader.subscribe_events()
-        bc = Broadcaster(trader_source_q, trader_hub, server.frontend, "trader")
+        bc = Broadcaster(trader_source_q, trader_hub, lambda: server.frontend, "trader")
         broadcasters.append(bc)
 
     if quote is not None:
-        quote_hub = server.setup_hub("quote.subscribe_events")
+        # drop_oldest: 有界内存 + 无队头阻塞 —— 慢订阅者丢旧帧而非阻塞他人。
+        # 但 TopkQuoteCache 需要无损聚合 OHLCV(丢 tick 会破坏 volume/amount),
+        # 故加大缓冲 maxsize=65536(约 1 小时行情)给客户端追赶余量; 突发仍可能
+        # 丢帧, dropped_count 会累计, 生产需监控该计数。
+        quote_hub = server.setup_hub("quote.subscribe_events", maxsize=65536, drop_policy="drop_oldest")
         quote_source_q = quote.subscribe_events()
-        bc2 = Broadcaster(quote_source_q, quote_hub, server.frontend, "quote")
+        bc2 = Broadcaster(quote_source_q, quote_hub, lambda: server.frontend, "quote")
         broadcasters.append(bc2)
 
     # Start broadcasters
