@@ -5,7 +5,7 @@
 ## 一、系统架构总览
 
 ```
-┌──────────────────────────── 容器侧（ARM Linux）────────────────────────────┐
+┌──────────────────────────── 容器侧（x86-64 Linux）────────────────────────────┐
 │                                                                            │
 │  scripts/run_server.py（入口）                                              │
 │    │                                                                       │
@@ -17,12 +17,12 @@
 │    ├── ZmqServer.setup_hub("quote.subscribe_events")                       │
 │    ├── Broadcaster(trader_source_q, trader_hub, server.frontend)           │
 │    ├── Broadcaster(quote_source_q, quote_hub, server.frontend)             │
-│    └── ZmqServer.start() → 启动 zmq.proxy + workers                        │
+│    └── ZmqServer.start() → 启动 _pump_pipe 双向泵 + workers                        │
 │                                                                            │
 │  ┌──────────────────────────────────────────────────────────────────────┐  │
 │  │                        ZmqServer                                     │  │
 │  │                                                                      │  │
-│  │  ┌─────────┐    zmq.proxy     ┌─────────┐    DEALER     ┌─────────┐  │  │
+│  │  ┌─────────┐    _pump_pipe 双向泵     ┌─────────┐    DEALER     ┌─────────┐  │  │
 │  │  │ ROUTER  │◀───────────────▶│ DEALER  │◀─────────────▶│ Workers │  │  │
 │  │  │(sync)   │   (C-level)      │(sync)   │   (asyncio)   │ (N个)   │  │  │
 │  │  └─────────┘                  └─────────┘               └────┬────┘  │  │
@@ -57,15 +57,15 @@
 │  │       ▼                                                               │  │
 │  │  server.frontend.send_multipart([identity, req_id, body])             │  │
 │  │       │                                                               │  │
-│  │       ▼  (通过 zmq.proxy ROUTER 推回客户端)                            │  │
+│  │       ▼  (通过 _pump_pipe 双向泵 ROUTER 推回客户端)                            │  │
 │  └──────────────────────────────────────────────────────────────────────┘  │
 │                                                                            │
 └────────────────────────────────────────────────────────────────────────────┘
          │ TCP 5570
          ▼
 ┌──────────────────────────── 宿主机侧（macOS）──────────────────────────────┐
-│  client/zmq_client.py                                                      │
-│    XtpClient(endpoint)                                                     │
+│  bt_studio/plugins/zmq_client/zmq_client.py                                                      │
+│    ZmqClient(endpoint)                                                     │
 │      .connect() → DEALER socket                                            │
 │      .call(method, params) → 单响应                                        │
 │      .subscribe(method, params) → 流式 yield                               │
@@ -93,7 +93,7 @@
 | `hwm` | zmq_server (_start_proxy, _worker), client (set_hwm) | ✅ |
 | `pubsub_maxsize` | zmq_server (setup_hub → BroadcastHub maxsize) | ✅ |
 | `query_timeout` | run_server → TraderService(query_timeout=...) | ✅ |
-| `enable_ipv6` | client (XtpClient enable_ipv6 param) | ✅ |
+| `enable_ipv6` | client (ZmqClient enable_ipv6 param) | ✅ |
 
 ### 接口层 `xtp_service/api/`
 
@@ -123,16 +123,16 @@
 
 | 文件 | 关键符号 | 集成位置 | 状态 |
 |---|---|---|---|
-| `zmq_server.py` | `zmq.proxy` | _start_proxy → run_in_executor | ✅ |
+| `zmq_server.py` | `_pump_pipe 双向泵` | start() 创建 frontend↔backend 两条 asyncio 泵协程 | ✅ |
 | `zmq_server.py` | `_handle_subscription()` | _worker 调用（is_on_subscribe=True 且 hub 存在时） | ✅ |
 | `zmq_server.py` | `setup_hub()` | run_server 调用 | ✅ |
 | `zmq_server.py` | `_handle_request(error frame fix)` | _worker 调用（非订阅请求） | ✅ |
 | `pubsub.py` | `BroadcastHub` | zmq_server.hubs 持有 | ✅ |
 | `pubsub.py` | `Broadcaster` | run_server 创建 + start/stop | ✅ |
-| `pubsub.py` | `Broadcaster.run()` | 从 source_queue 取帧 → publish → socket send | ✅ |
+| `pubsub.py` | `Broadcaster.run()` | 从 source_queue 取帧 → publish 扇出到各 sub.queue；per-subscriber pump 协程独立 drain+send | ✅ |
 | `pubsub.py` | `publish_nowait()` | — | 🔶 **已定义但未被调用**（C++ 线程安全版本，当前 SPI 回调经 call_soon_threadsafe 走 async publish） |
 
-### 客户端 `client/`
+### 客户端 `tests/client/`（test fixture，规范 client 在 bt_studio/plugins/zmq_client + plugins/xtp）
 
 | 文件 | 关键特性 | 状态 |
 |---|---|---|
@@ -148,14 +148,14 @@
 ```
 Client.call("ping", {})
   → DEALER.send([req_id, msgpack({method:"ping", params:{}})])
-  → zmq.proxy ROUTER → DEALER → Worker
+  → _pump_pipe 双向泵 ROUTER → DEALER → Worker
   → Worker._worker: unpack_request → is_on_subscribe? No
   → Worker._handle_request → registry.dispatch(request)
   → handler 返回 {pong: True}
   → encode_response(result={pong:True})
   → Worker.send([identity, req_id, body])
   → Worker.send([identity, req_id, EOF])
-  → zmq.proxy DEALER → ROUTER → Client
+  → _pump_pipe 双向泵 DEALER → ROUTER → Client
   → Client._recv_loop → decode_payload → q.put
   → Client.call 返回 last frame
 ```
@@ -165,7 +165,7 @@ Client.call("ping", {})
 ```
 Client.subscribe("trader.subscribe_events", {})
   → DEALER.send([req_id, msgpack({method, params})])
-  → zmq.proxy → Worker
+  → _pump_pipe 双向泵 → Worker
   → Worker._worker: unpack_request → is_on_subscribe? Yes, hub exists? Yes
   → Worker._handle_subscription:
       hub.subscribe(identity, req_id) → 创建 Subscriber
@@ -188,7 +188,7 @@ Broadcaster.run() (async task):
   → hub.publish(frame) → fan-out 到所有 Subscriber.queue
   → for each Subscriber:
       server.frontend.send([identity, req_id, encode_response(result=frame)])
-  → zmq.proxy ROUTER → Client
+  → _pump_pipe 双向泵 ROUTER → Client
   → Client._recv_loop → yield frame
 ```
 
@@ -227,7 +227,7 @@ SIGINT/SIGTERM
   → _shutdown():
       1. server.stop()
          → shutdown_event.set()
-         → close proxy sockets → zmq.proxy 退出
+         → close proxy sockets → _pump_pipe 双向泵 退出
          → cancel workers → gather
          → close frontend/backend → context.term
       2. broadcaster.stop() (trader + quote 各一个)
@@ -250,5 +250,5 @@ SIGINT/SIGTERM
 | `test_query_timeout.py` | api/trader_service.py | _do_query 超时保护 |
 | `test_pubsub.py` | transport/pubsub.py | BroadcastHub + Broadcaster |
 | `test_error_frames.py` | transport/zmq_server.py | 错误帧走 error 字段 |
-| `test_zmq_loopback.py` | transport/zmq_server.py + client/ | ping/pong + 流式回归 |
+| `test_zmq_loopback.py` | transport/zmq_server.py + tests/client/ | ping/pong + 流式回归 |
 | `test_zmq_loopback_ext.py` | transport/zmq_server.py | 订阅不阻塞 worker + 突发背压 |

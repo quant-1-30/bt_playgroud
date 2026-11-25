@@ -103,13 +103,15 @@
 | `scripts/run_server.py` | query_timeout 注入 / 关闭顺序 |
 | `README.md` | 更新协议帧格式 / 错误码 / 配置项 / 测试说明 |
 
-## 测试覆盖
+| `tests/test_zmq_loopback_ext.py` | 订阅不阻塞 worker / 5000 帧突发背压 / `TopkQuoteCache` 10000 帧零丢帧压测 |
 
-| 测试文件 | 覆盖点 |
-|---|---|
-| `tests/test_protocol.py` | encode_error / unpack_request 容错 / RpcError |
-| `tests/test_query_timeout.py` | _do_query 超时不泄漏协程 |
-| `tests/test_pubsub.py` | BroadcastHub subscribe/publish/drop/unsubscribe / Broadcaster 帧格式 |
-| `tests/test_error_frames.py` | 错误帧走 error 字段 / method not found / handler exception |
-| `tests/test_zmq_loopback.py` | ping/pong / 流式多帧（回归） |
-| `tests/test_zmq_loopback_ext.py` | 订阅不阻塞 worker / 5000 帧突发背压 |
+## 2026-11 补充审计与零丢帧实时行情引擎 (`TopkQuoteCache`)
+
+在后续生产级全链路联调审计中，定位并修复了 **3 处零丢帧实时订阅关键缺陷**，并新增了 C-double 连续内存布局的 `TopkQuoteCache` 客户端组件：
+
+| 级别 | 发现问题 / 优化项 | 所在文件 | 修复与架构设计 |
+| :---: | :--- | :--- | :--- |
+| **P0** | **`_handle_subscription` 提前发送 `EOF` 断流** | `xtp_service/transport/zmq_server.py` | 注册 `BroadcastHub` 并回包 `{"subscribed": True}` 后不再发送 `EOF`，防止 `ZmqClient._recv_loop` 提前销毁 `rid` 队列导致后续 XTP 行情帧静默丢弃。 |
+| **P0** | **双 `ROUTER` 套接字未绑定 / 跨线程黑洞** | `xtp_service/transport/zmq_server.py` | 重构为单事件循环 `zmq.asyncio` 双向协程转发（`ROUTER` 前端 $\leftrightarrow$ `inproc://` `DEALER` 后端），`Broadcaster` 与 Worker Pool 安全共享同一前端套接字，消除跨线程发送黑洞。 |
+| **P0** | **`Broadcaster.run` 未消费 `sub.queue` 积压** | `xtp_service/transport/pubsub.py` & `scripts/run_server.py` | 改为 **per-subscriber pump 协程**逐帧 `await sub.queue.get()` 消费推送（扇出与发送解耦，消除慢订阅者的队头阻塞）；行情 `quote.subscribe_events` 采用 `drop_oldest`（有界内存、慢消费者丢旧帧而非拖垮全局）。 |
+| **Opt** | **`TopkQuoteCache` 零丢帧 240-bar 聚合缓存** | `bt_studio/plugins/xtp/quote_cache.py`（规范；本仓库 `tests/client/quote_cache.py` 为 loopback 测试夹具副本） | 1. **零缝隙握手**：先订阅 `quote.subscribe_events` 就绪后再发 `quote.subscribe_market_data` 订阅当月 Top-K 股票；<br>2. **高水位缓冲**：客户端配置 `RCVHWM=65536` + `16MB SO_RCVBUF`；<br>3. **$O(1)$ C 数组更新**：纯标准库 `array('d')` 预分配 `(N_sids * 240)` 连续内存，增量还原成交量/额并实时乘算 `hfq_scales`，已通过 10,000 帧突发零丢帧压测。 |
