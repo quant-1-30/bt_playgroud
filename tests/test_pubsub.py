@@ -162,3 +162,32 @@ async def test_broadcaster_same_identity_multiple_subscriptions():
         await task
     except asyncio.CancelledError:
         pass
+
+
+async def test_broadcaster_send_future_failure_unsubscribes():
+    """回归: zmq.asyncio.Socket.send_multipart 返回 Future (非 coroutine), 失败时必须
+    await 以捕获异常并退订, 否则变成 "Future exception was never retrieved" 未捕获异常。"""
+    hub = BroadcastHub(maxsize=10)
+    sub = hub.subscribe(b"dead-client", b"req-id")
+
+    class FutureSocket:
+        def send_multipart(self, frames):  # 同步返回 Future, 模拟 zmq.asyncio 行为
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_exception(RuntimeError("Host unreachable"))
+            return fut
+
+    bc = Broadcaster(asyncio.Queue(), hub, FutureSocket(), "test")
+    task = asyncio.create_task(bc.run())
+    await asyncio.sleep(0.05)
+    await bc.source_queue.put({"event": "e1"})
+    await asyncio.sleep(0.15)
+
+    # 发送失败 → 死客户端应被正常退订 (而非未捕获 Future 异常)
+    assert sub.alive is False
+    assert len(hub._subscribers) == 0
+
+    await bc.stop()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass

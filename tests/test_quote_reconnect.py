@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 
@@ -11,6 +12,9 @@ from xtp_service.config import XtpQuoteConfig
 
 def _make_service(monkeypatch, calls):
     class MockQuoteApi:
+        def __init__(self):
+            calls["created"] = calls.get("created", 0) + 1
+
         def createQuoteApi(self, *a):
             pass
 
@@ -25,7 +29,8 @@ def _make_service(monkeypatch, calls):
             calls["subscribe"].append((list(tickers), eid))
             return 0
 
-        def unsubscribeMarketData(self, *a):
+        def unSubscribeMarketData(self, tickers, count, eid):  # 原生方法名 (大写 S), 无小写别名
+            calls.setdefault("unsub", []).append((list(tickers), eid))
             return 0
 
         def exit(self):
@@ -229,4 +234,90 @@ async def test_reconnect_no_concurrent_attempts_during_slow_login(monkeypatch):
         assert time.monotonic() - t0 < 5.0, "放行后重连未完成"
 
     assert calls["login"] == 2, "一次成功即止, 不得再次登录"
+    await svc.stop()
+
+
+async def test_subscribe_and_resubscribe_pass_dict_specs_to_xtp_api(monkeypatch):
+    """锁定 XTP 契约 (容器内不登录探针实测): subscribeMarketData 的 list 元素必须是订阅意图
+    dict —— 原生封装对每个元素做 dict(elem), 传 str 会抛 ValueError 并使订阅挂死。
+    订阅与断线重订阅都必须原样传 dict。"""
+    calls = {"login": 0, "subscribe": [], "exited": False}
+    svc = _make_service(monkeypatch, calls)
+    await svc.start(asyncio.get_running_loop())
+    spec = {"ticker": "600519", "exchange_id": 1}
+
+    svc.subscribe_market_data([spec])
+    assert calls["subscribe"][0] == ([spec], 1)
+
+    svc._resubscribe_all()  # 断线重订阅同样必须传 dict
+    assert calls["subscribe"][-1] == ([spec], 1)
+    await svc.stop()
+
+
+async def test_reconnect_relogins_on_same_api_without_exit(monkeypatch):
+    """回归 (容器内 SDK 日志实证): 断开后 SDK 工作线程已自行退出, 重连若对旧实例 exit() 并重建
+    会让进程原生崩溃 (两次真实断线后进程均在数秒内消失, 且无任何重登录记录)。
+    必须在同一 API 实例上重新 login, 全程不 exit、不新建实例。"""
+    calls = {"login": 0, "subscribe": [], "exited": False}
+    svc = _make_service(monkeypatch, calls)
+    await svc.start(asyncio.get_running_loop())
+    api = svc._api
+
+    api.onDisconnected(10200006)
+    for _ in range(80):
+        if svc.started and calls["login"] >= 2:
+            break
+        await asyncio.sleep(0.05)
+
+    assert svc.started and calls["login"] == 2
+    assert svc._api is api              # 同一个 API 实例
+    assert calls["created"] == 1        # 没有重建
+    assert calls["exited"] is False     # 重连过程不 exit
+
+    await svc.stop()
+    assert calls["exited"] is True      # 只在 stop 时 exit 一次
+
+
+async def test_sub_result_failures_are_summarized_per_batch(monkeypatch, caplog):
+    """真实 XTP (容器内探针实证): subscribeMarketData 恒返回 0, 额度不足 (11200008) 只在逐只
+    onSubMarketData 回调里体现。服务端必须按批汇总告警, 否则"只订到部分标的"完全静默;
+    回调仍需原样转发给客户端 (客户端据此校验)。"""
+    calls = {"login": 0, "subscribe": [], "exited": False}
+    svc = _make_service(monkeypatch, calls)
+    await svc.start(asyncio.get_running_loop())
+    q = svc.subscribe_events()
+    ok = {"error_id": 0, "error_msg": ""}
+    quota = {"error_id": 11200008, "error_msg": "tickers or sessions used up"}
+
+    with caplog.at_level(logging.WARNING, logger="xtp_service.api.quote_service"):
+        svc._api.onSubMarketData({"ticker": "600000"}, ok, False)
+        svc._api.onSubMarketData({"ticker": "600001"}, quota, False)
+        svc._api.onSubMarketData({"ticker": "600002"}, quota, True)  # 沪市批末 → 汇总 2 只
+        svc._api.onSubMarketData({"ticker": "000001"}, ok, True)  # 深市批全成功 → 无告警
+    await asyncio.sleep(0.01)
+
+    warnings = [r.getMessage() for r in caplog.records if "XTP 行情订阅失败" in r.getMessage()]
+    assert len(warnings) == 1 and "2 只" in warnings[0] and "11200008" in warnings[0]
+    assert svc._sub_fail_count == 0 and svc._sub_fail_sample is None
+    frames = [q.get_nowait() for _ in range(4)]
+    assert [f["event"] for f in frames] == ["onSubMarketData"] * 4
+    assert frames[1]["error"] == quota
+    await svc.stop()
+
+
+async def test_unsubscribe_calls_native_capitalised_name_and_drops_from_resubscribe_set(monkeypatch):
+    """回归 (真实 XTP 实测): 原生方法名是 unSubscribeMarketData (大写 S), list 元素必须是 dict。
+    此前服务端调用小写 unsubscribeMarketData —— 真实服务器上恒 AttributeError、退订从未生效
+    (mock 用的是小写名, 所以单测一直通过)。退订后的标的在重连时也不得再重订阅。"""
+    calls = {"login": 0, "subscribe": [], "unsub": [], "exited": False}
+    svc = _make_service(monkeypatch, calls)
+    await svc.start(asyncio.get_running_loop())
+    spec = {"ticker": "600519", "exchange_id": 1}
+    svc.subscribe_market_data([spec])
+
+    assert svc.unsubscribe_market_data([spec]) == {"ret": 0, "details": [{"exchange_id": 1, "ret": 0}]}
+    assert calls["unsub"] == [([spec], 1)]
+    assert svc._subscribed[1] == {}
+    svc._resubscribe_all()
+    assert len(calls["subscribe"]) == 1  # 只剩最初那次订阅, 退订的未被重订阅
     await svc.stop()

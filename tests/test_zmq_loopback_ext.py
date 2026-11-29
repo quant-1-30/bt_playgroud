@@ -102,6 +102,12 @@ async def test_topk_quote_cache_zero_drop_10k_burst():
             self.sub_called = []
         def subscribe_market_data(self, tickers):
             self.sub_called.extend(tickers)
+            for spec in tickers:  # 真实 XTP 在 ack 之后逐只回调订阅结果
+                source_q.put_nowait({
+                    "event": "onSubMarketData",
+                    "data": {"ticker": spec["ticker"], "exchange_id": spec.get("exchange_id")},
+                    "error": {"error_id": 0, "error_msg": ""},
+                })
             return {"ret": 0}
         def unsubscribe_market_data(self, tickers):
             return {"ret": 0}
