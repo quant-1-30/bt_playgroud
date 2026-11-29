@@ -28,7 +28,7 @@ def _make_spi_class(quote_base: type) -> type:
 
         def onSubMarketData(self, data, error, last):
             if self._owner:
-                self._owner._emit_event("onSubMarketData", data, error)
+                self._owner._on_sub_result(data, error, last)
 
         def onDepthMarketData(self, data, *args):
             if self._owner:
@@ -67,6 +67,9 @@ class QuoteService(XtpBaseService):
         self._subscribed: dict[int, dict[str, dict]] = {}
         self._reconnect_task: Optional[asyncio.Task] = None
         self._stopping = False
+        # 当前一批订阅回调里的失败计数与样例 (回调 last=True 时汇总告警并归零)
+        self._sub_fail_count = 0
+        self._sub_fail_sample: Any = None
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -76,27 +79,32 @@ class QuoteService(XtpBaseService):
 
         self._loop = loop
         self._vnxtpquote = import_quote_api()
-        self._create_and_login()
-        self._started = True
-        log.info("XTP quote logged in")
-
-    def _create_and_login(self) -> None:
-        """QuoteApi"""
-        if self._api is not None:
-            try:
-                self._api.exit()
-            except Exception:
-                pass
-            self._api = None
         SpiClass = _make_spi_class(self._vnxtpquote.QuoteApi)
         api = SpiClass()
         api._owner = self
         api.createQuoteApi(self._cfg.client_id, self._cfg.log_path, self._cfg.log_level)
         api.setHeartBeatInterval(self._cfg.heartbeat_interval)
-        ret = api.login(self._cfg.ip, self._cfg.port, self._cfg.user, self._cfg.password, 1, "")
-        if ret != 0:
-            raise RuntimeError(f"XTP quote login failed: {api.getApiLastError()}")
         self._api = api
+        self._login()
+        self._started = True
+        log.info("XTP quote logged in")
+
+    def _login(self) -> None:
+        ret = self._api.login(self._cfg.ip, self._cfg.port, self._cfg.user, self._cfg.password, 1, "")
+        if ret != 0:
+            raise RuntimeError(f"XTP quote login failed: {self._api.getApiLastError()}")
+
+    def _on_sub_result(self, data: Any, error: Any, last: Any) -> None:
+        err_id = error.get("error_id") if isinstance(error, dict) else None
+        if err_id:
+            self._sub_fail_count += 1
+            self._sub_fail_sample = (data.get("ticker") if isinstance(data, dict) else None, error)
+        if last:
+            n, sample = self._sub_fail_count, self._sub_fail_sample
+            if n:
+                log.warning("XTP 行情订阅失败 %d 只, 例如 %s: %s", n, sample[0], sample[1])
+            self._sub_fail_count, self._sub_fail_sample = 0, None
+        self._emit_event("onSubMarketData", data, error)
 
     async def stop(self) -> None:
         self._stopping = True
@@ -136,7 +144,6 @@ class QuoteService(XtpBaseService):
         while not self._stopping:
             await asyncio.sleep(backoff)
             try:
-                # login/exit/subscribe block api
                 await asyncio.to_thread(self._reconnect_once)
                 self._started = True
                 log.info("XTP quote reconnected (重订阅 %d 个分组)", len(self._subscribed))
@@ -148,11 +155,13 @@ class QuoteService(XtpBaseService):
         self._reconnect_task = None
 
     def _reconnect_once(self) -> None:
-        self._create_and_login()
+        self._login()
         self._resubscribe_all()
 
     def _resubscribe_all(self) -> None:
         for eid, bucket in list(self._subscribed.items()):
+            if not bucket:
+                continue  
             items = list(bucket.values())
             r = self._api.subscribeMarketData(items, len(items), eid)
             if r != 0:
@@ -179,7 +188,8 @@ class QuoteService(XtpBaseService):
             eid = t.get("exchange_id", 2) if isinstance(t, dict) else 2
             name = t.get("ticker") if isinstance(t, dict) else str(t)
             self._subscribed.get(eid, {}).pop(name, None)
-        return self._grouped_call(tickers, self._api.unsubscribeMarketData)
+        
+        return self._grouped_call(tickers, self._api.unSubscribeMarketData)
 
     def _grouped_call(self, tickers: list, api_fn) -> dict:
         groups: dict[int, list] = {}

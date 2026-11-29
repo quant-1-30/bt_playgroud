@@ -153,7 +153,7 @@ class Broadcaster:
         if sock is None:
             return
         res = sock.send_multipart(frames)
-        if asyncio.iscoroutine(res):
+        if res is not None:
             await res
 
     async def _pump_subscriber(self, sub: Subscriber) -> None:
