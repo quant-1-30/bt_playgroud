@@ -136,7 +136,10 @@ asyncio.run(main())
 | `trader.cancel_order` | 单响应 | 撤单，params `{order_xtp_id}`，返回 `{ret}` |
 | `trader.subscribe_events` | 流式(订阅) | 订阅订单/成交主动推送 |
 | `quote.subscribe_market_data` | 单响应 | 订阅行情，params `{tickers: [{ticker, exchange_id}]}`，按 exchange_id 分组 |
+| `quote.unsubscribe_market_data` | 单响应 | 退订行情，params `{tickers: [{ticker, exchange_id}]}`，按 exchange_id 分组 |
 | `quote.subscribe_events` | 流式(订阅) | 订阅行情推送 |
+
+> **行情订阅的逐只结果**：`quote.subscribe_market_data` 的应答 `{ret, details}` 只反映调用是否发出（XTP 调用层恒返回 0）。每只标的的真实结果在应答之后以 `onSubMarketData` 事件逐只推送到 `quote.subscribe_events`：`data` 为标的，`error` 为 `{error_id, error_msg}`。`11200008`（`tickers or sessions used up`）表示订阅额度不足——行情额度**按交易所、按会话**计（当前测试账号每所 100 只），退订后释放，重新登录后重置；`11200003`（`unknown security`）表示代码不存在。服务端按批汇总告警；客户端 `TopkQuoteCache.start()` 会等逐只结果收齐后校验，有被拒标的即抛 `QuoteSubscribeError`。
 
 > **错误帧语义**：错误始终通过 `error` 字段返回（`{error: {code, message}}`），不会被包装为 `result`。客户端通过检查 `error` 键判断成功/失败。
 
